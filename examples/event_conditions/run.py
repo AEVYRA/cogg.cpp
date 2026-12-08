@@ -131,50 +131,60 @@ def exercise(build, directory, name, case, models):
     print(f"{name}: stored {plan}", flush=True)
     require(set(plan["all_of"]) == set(readings) and plan["cancel_on"] == cancel, "wrong selected condition")
     require(not root.wake(), "premature wake after planning")
+    failures = []
     for mode in ("complete", "cancel", "cancel-before-wake"):
-        run = Run(build, directory, name, models)
-        run.db = directory / f"{name}-{mode}.db"
-        with sqlite3.connect(root.db) as src, sqlite3.connect(run.db) as dst:
-            src.backup(dst)
-        require(run.trace()["head"] == paused["head"], "checkpoint mismatch")
-        pairs = list(readings.items())
-        if mode == "cancel-before-wake":
-            pairs.reverse()
-        for index, (event, value) in enumerate(pairs):
+        try:
+            run = Run(build, directory, name, models)
+            run.db = directory / f"{name}-{mode}.db"
+            with sqlite3.connect(root.db) as src, sqlite3.connect(run.db) as dst:
+                src.backup(dst)
+            require(run.trace()["head"] == paused["head"], "checkpoint mismatch")
+            exercise_history(run, readings, cancel, reason, mode)
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            failures.append(f"{name}/{mode}: {error}")
+            print(f"  {mode}: failed: {error}", flush=True)
+    return failures
+
+
+def exercise_history(run, readings, cancel, reason, mode):
+    pairs = list(readings.items())
+    if mode == "cancel-before-wake":
+        pairs.reverse()
+    for index, (event, value) in enumerate(pairs):
+        run.send(event, event, value)
+        if index < len(pairs) - 1 and mode != "cancel":
+            require(not run.wake(), "partial evidence woke the model")
+        if index == 0:
+            run.send("notice-1", "notice", "noticeboard updated")
             run.send(event, event, value)
-            if index < len(pairs) - 1 and mode != "cancel":
-                require(not run.wake(), "partial evidence woke the model")
-            if index == 0:
-                run.send("notice-1", "notice", "noticeboard updated")
-                run.send(event, event, value)
-                run.send("repeat-" + event, event, value)
-                require(not run.wake(), "distractor or duplicate woke the model")
-                if mode == "cancel":
-                    run.send(cancel, cancel, reason)
-                    require(run.wake(), "cancellation did not wake successor")
-        run.send("notice-2", "notice", "noticeboard cleared")
-        if mode == "cancel-before-wake":
-            # A queued external cancellation takes precedence over the unconsumed ready wake.
-            run.send(cancel, cancel, reason)
-        if mode != "cancel":
-            require(run.wake(), "condition was satisfied without a wake")
-        # A late event with a distinct delivery key must also respect terminal state.
-        run.send("late", *pairs[-1])
-        run.send("late-cancel", cancel, reason)
-        require(not run.wake(), "terminal state reopened")
-        trace = run.trace()
-        outputs = [c["body"]["proposal"]["text"] for c in trace["commits"][1:]
-                   if c["body"]["proposal"]["kind"] == "speech"]
-        wakes = [a for a in trace["attempts"] if a["body"]["backend"] == (models[1] if models else "successor")]
-        require(len(wakes) == 1, "unexpected successor invocation count")
-        if mode == "complete":
-            require(trace["memory"]["status"] == "published" and len(outputs) == 1 and
-                    all(value in outputs[0] for value in readings.values()), f"wrong publication: {outputs}")
-        else:
-            require(trace["memory"]["status"] == "cancelled" and not outputs and trace["memory"]["reason"],
-                    "cancellation did not hold")
-        run.command("verify")
-        print(f"  {mode}: {trace['memory']['status']}, {len(outputs)} output(s), verified", flush=True)
+            run.send("repeat-" + event, event, value)
+            require(not run.wake(), "distractor or duplicate woke the model")
+            if mode == "cancel":
+                run.send(cancel, cancel, reason)
+                require(run.wake(), "cancellation did not wake successor")
+    run.send("notice-2", "notice", "noticeboard cleared")
+    if mode == "cancel-before-wake":
+        # A queued external cancellation takes precedence over the unconsumed ready wake.
+        run.send(cancel, cancel, reason)
+    if mode != "cancel":
+        require(run.wake(), "condition was satisfied without a wake")
+    # A late event with a distinct delivery key must also respect terminal state.
+    run.send("late", *pairs[-1])
+    run.send("late-cancel", cancel, reason)
+    require(not run.wake(), "terminal state reopened")
+    trace = run.trace()
+    outputs = [c["body"]["proposal"]["text"] for c in trace["commits"][1:]
+               if c["body"]["proposal"]["kind"] == "speech"]
+    wakes = [a for a in trace["attempts"] if a["body"]["backend"] == (run.models["successor"] or "successor")]
+    require(len(wakes) == 1, "unexpected successor invocation count")
+    if mode == "complete":
+        require(trace["memory"]["status"] == "published" and len(outputs) == 1 and
+                all(value in outputs[0] for value in readings.values()), f"wrong publication: {outputs}")
+    else:
+        require(trace["memory"]["status"] == "cancelled" and not outputs and trace["memory"]["reason"],
+                "cancellation did not hold")
+    run.command("verify")
+    print(f"  {mode}: {trace['memory']['status']}, {len(outputs)} output(s), verified", flush=True)
 
 
 def main():
@@ -191,8 +201,15 @@ def main():
         directory = args.directory or Path(tmp)
         if args.directory:
             directory.mkdir(parents=True, exist_ok=False)
+        failures = []
         for name, case in CASES.items():
-            exercise(args.build_dir.resolve(), directory, name, case, args.models)
+            try:
+                failures.extend(exercise(args.build_dir.resolve(), directory, name, case, args.models))
+            except (ValueError, OSError, subprocess.SubprocessError) as error:
+                failures.append(f"{name}: {error}")
+                print(f"{name}: failed: {error}", flush=True)
+        if failures:
+            raise SystemExit("\n".join(failures))
 
 
 if __name__ == "__main__":

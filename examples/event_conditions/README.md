@@ -49,3 +49,24 @@ specific predicate comes from the planner. Cancellation processed before a
 publication wins; later deliveries preserve an already committed result. Exactly
 once here counts a speech record in one Store history. Delivery to an external
 recipient would require its own acknowledgement and deduplication contract.
+
+## Observed local results
+
+Each column below covers three independent histories of one task: publication
+after all reports, cancellation after the first report, and cancellation between
+readiness and publication. Both tasks used the same prompts and event catalog.
+The two Ollama models were `qwen2.5:3b-instruct-q4_K_M` (357c53fb659c) and
+`gemma4:e2b` (7fbdbf8f5e45). Each model chose the correct stored plan for both
+tasks when it was the planner.
+
+| Planner → successor | Warehouse | Watering |
+| --- | --- | --- |
+| Qwen → Gemma | 3/3 | 2/3 |
+| Gemma → Qwen | 1/3 | 0/3 |
+
+As successor, Gemma cancelled the watering publication on a frost warning that
+had never arrived. Qwen attempted to publish in all four cancellation histories.
+Its watering summary also changed “22 percent” to “22%” and “68 percent” to
+“68%”, failing the verbatim reading check. Each rejected proposal left the task
+pending with zero speech records. The deterministic reference actors passed all
+six histories. These counts describe the two prompts and model builds exercised.
