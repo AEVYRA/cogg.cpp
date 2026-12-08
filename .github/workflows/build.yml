@@ -11,4 +11,18 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libsqlite3-dev libssl-dev nlohmann-json3-dev libcurl4-openssl-dev
       - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCOGG_SANITIZE=${{ matrix.sanitize }} -DCOGG_HTTP=ON -DCOGG_SELF=ON -DCOGG_TUI=ON -DCOGG_PERCEPTION=ON -DCOGG_CONTINUATION_EXAMPLE=ON
       - run: cmake --build build -j2
-      - run: ctest --test-dir build --output-on-failure
+      - run: ctest --test-dir build --output-on-failure --output-junit "$GITHUB_WORKSPACE/build/ctest.xml"
+        id: tests
+      - name: Identify failed tests in the check annotations
+        if: failure() && steps.tests.outcome == 'failure'
+        working-directory: build
+        shell: python
+        run: |
+          import xml.etree.ElementTree as ET
+
+          for case in ET.parse("ctest.xml").iterfind(".//testcase"):
+              if case.find("failure") is None and case.find("error") is None:
+                  continue
+              output = case.findtext("system-out") or ""
+              message = (case.attrib["name"] + "\n" + output[-3000:]).strip()
+              print("::error::" + message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
