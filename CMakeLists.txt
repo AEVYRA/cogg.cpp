@@ -138,6 +138,8 @@ if(COGG_TUI)
 endif()
 option(COGG_CONTINUATION_EXAMPLE "Build the cross-process continuation example" OFF)
 if(COGG_CONTINUATION_EXAMPLE)
+  add_executable(cogg-event-step examples/event_conditions/step.cpp)
+  target_link_libraries(cogg-event-step PRIVATE cogg)
   add_executable(cogg-continuation-worker examples/continuation/worker.cpp)
   target_link_libraries(cogg-continuation-worker PRIVATE cogg)
 endif()
@@ -149,6 +151,8 @@ if(BUILD_TESTING)
     add_test(NAME continuation-example COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/examples/continuation/run.py
       --build-dir $<TARGET_FILE_DIR:cogg-continuation-worker>)
+    add_test(NAME event-conditions COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/examples/event_conditions/run.py --build-dir $<TARGET_FILE_DIR:cogg-event-step>)
   endif()
   add_executable(cogg-embedding-tests tests/embedding_test.cpp)
   target_link_libraries(cogg-embedding-tests PRIVATE cogg)

@@ -42,6 +42,9 @@ still applies. See [procedure source changes](docs/MEMORY.md#procedure-source-ch
 [Run the continuation example](examples/continuation/README.md) to follow one task
 through a process exit, an executor change and two possible outcomes after a desk opens.
 
+[Try model-selected wake conditions](examples/event_conditions/README.md) to let one
+model choose which events to wait for and another complete or cancel the task after restart.
+
 ## Core and memory improvements in v0.13
 
 `Runtime`, `RoutedRuntime` and `SelfRuntime` now share a unified attempt
