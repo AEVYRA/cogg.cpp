@@ -177,7 +177,32 @@ const std::string uncovered_filter =
     " NOT EXISTS (SELECT 1 FROM memory_links l JOIN memory_entries c ON c.id=l.note WHERE l.source=e.id AND "
     "l.covers=1 AND c.current=1 AND json_extract(c.body,'$.note.status')!='retracted' AND NOT EXISTS (SELECT "
     "1 FROM memory_links x JOIN memory_entries z ON z.id=x.source WHERE x.note=c.id AND z.current=0)) ";
-json wire_at(sqlite3 *db, const std::string &subject, const json &b, std::int64_t at) {
+constexpr auto legacy_view_schema = "cogg:memory-view/v1";
+constexpr auto view_schema = "cogg:memory-view/v2";
+
+json procedure_source_changes(sqlite3 *db, const std::string &subject, const json &sources, std::int64_t at) {
+    // Resolve each cited key at the view's tick, including when verifying an old admission.
+    Q q(db, R"SQL(
+        SELECT cited.id, latest.id, json_extract(latest.body, '$.note.status')
+        FROM json_each(?) AS sources
+        JOIN memory_entries AS cited ON cited.subject=? AND cited.id=sources.value
+        JOIN memory_entries AS latest ON latest.id=(
+            SELECT id FROM memory_entries WHERE subject=cited.subject AND key=cited.key AND tick<=?
+            ORDER BY tick DESC LIMIT 1
+        )
+        WHERE latest.id<>cited.id
+        ORDER BY sources.key
+    )SQL");
+    q.bind(1, sources.dump()).bind(2, subject).bind(3, at);
+    auto changes = json::array();
+    while (q.row())
+        changes.push_back({{"source_id", q.str(0)}, {"current_id", q.str(1)},
+                           {"change", q.str(2) == "retracted" ? "retracted" : "replaced"}});
+    return changes;
+}
+
+json wire_at(sqlite3 *db, const std::string &subject, const json &b, std::int64_t at,
+             bool include_source_changes = true) {
     auto current = [&](const json &source) {
         Q q(db,
             "SELECT id FROM memory_entries WHERE subject=? AND key=? AND tick<=? ORDER BY tick DESC LIMIT 1");
@@ -196,6 +221,8 @@ json wire_at(sqlite3 *db, const std::string &subject, const json &b, std::int64_
     j["tick"] = b.at("tick");
     j["current"] = current(b);
     j["summary_stale"] = stale;
+    if (include_source_changes && j.at("type") == "procedure")
+        j["source_changes"] = procedure_source_changes(db, subject, j.at("sources"), at);
     return j;
 }
 } // namespace
@@ -441,7 +468,8 @@ void memory_verify(sqlite3 *db, const std::string &subject, bool compare) {
         for (const auto &[k, v] : c.at("memory").items())
             need(state.contains(k) && state.at(k) == v, "context legacy source mismatch");
         const auto &view = c.at("view");
-        need(view.at("head") == a.at("parent") && view.at("schema") == "cogg:memory-view/v1",
+        const bool include_source_changes = view.at("schema") == view_schema;
+        need(view.at("head") == a.at("parent") && (include_source_changes || view.at("schema") == legacy_view_schema),
              "context head mismatch");
         std::set<std::string> ids;
         for (const auto &entry : view.at("items")) {
@@ -449,7 +477,7 @@ void memory_verify(sqlite3 *db, const std::string &subject, bool compare) {
             need(ids.insert(id).second, "duplicate context source");
             auto b = get(raw, subject, id);
             need(b.at("tick").get<std::int64_t>() <= a.at("tick").get<std::int64_t>() &&
-                     wire_at(raw, subject, b, a.at("tick").get<std::int64_t>()) == entry,
+                     wire_at(raw, subject, b, a.at("tick").get<std::int64_t>(), include_source_changes) == entry,
                  "context memory source mismatch");
         }
         const auto bytes = json({{"memory", c.at("memory")}, {"view", view}}).dump().size();
@@ -585,7 +613,7 @@ void project_memory(Present &p, const json &candidates, const MemoryPolicy &poli
     policy_ok(policy);
     const auto legacy = p.state.memory;
     p.working_memory = json::object();
-    p.memory_view = {{"schema", "cogg:memory-view/v1"},
+    p.memory_view = {{"schema", view_schema},
                      {"head", p.state.head},
                      {"strategy", policy.strategy},
                      {"query", policy.query},

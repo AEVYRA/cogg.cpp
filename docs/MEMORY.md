@@ -58,6 +58,24 @@ failed or competing proposal cannot publish a separate memory history. Sources
 must name earlier deposits of the same subject; arbitrary external identifiers
 are not implicitly trusted imports.
 
+### Procedure source changes
+
+In `cogg:memory-view/v2`, every returned procedure includes a `source_changes`
+array. Each element refers to one directly cited version and the latest version
+of that key at the view's head. For example, after a collection point moves:
+
+```json
+{"source_id":"<original location ID>","current_id":"<new location ID>","change":"replaced"}
+```
+
+The array follows citation order and is empty when every citation is current.
+`retracted` means the latest version is a retraction; a later active version
+is reported as `replaced`. Use `Store::memory_record` with either ID to inspect
+the deposit. The procedure keeps its own status. Hosts decide whether a changed
+source affects its applicability. History searches evaluate citations at the
+search head, including for historical procedures. Stored admissions retain
+their original view and verify at their original tick, including v1 admissions.
+
 ## Compaction with recoverable detail
 
 Write an active summary with explicit sources, and put the IDs it condenses in

@@ -241,6 +241,70 @@ void crash() {
     }
     std::cout << "PASS SIGKILL before/after atomic typed-memory commit\n";
 }
+void procedure_source_changes() {
+    Temp tmp;
+    Store s(tmp.db());
+    s.create("s", {1, 100, 100000}, 0);
+    write(s, {{"room", "Return books in room A.", "fact"},
+              {"hours", "The desk closes at five.", "fact"},
+              {"card", "Bring your card.", "fact"}}, 1);
+    auto facts = recall(s, "books");
+    auto room = entry(facts, "room").at("id").get<std::string>();
+    auto hours = entry(facts, "hours").at("id").get<std::string>();
+    auto card = entry(facts, "card").at("id").get<std::string>();
+    write(s, {{"returns", "Visit room A before five with your card.", "procedure",
+               "active", {hours, card, room}, {}}}, 2);
+    auto initial = recall(s, "returns");
+    check(initial.at("view").at("schema") == "cogg:memory-view/v2" &&
+              entry(initial, "returns").at("source_changes") == json::array(),
+          "unchanged procedure evidence");
+    auto admit = [&](millis now) {
+        s.submit("s", std::to_string(now), {{"text", "returns"}}, now);
+        auto a = s.admit("s", "fixture", now, MemoryPolicy{});
+        check(a.has_value(), "missing procedure admission");
+        return *a;
+    };
+    auto before = admit(3);
+    check(entry(json{{"view", before.present.memory_view}}, "returns").at("source_changes").empty(),
+          "unexpected change before replacement");
+    Proposal move;
+    move.notes = {{"room", "Use room B for returns.", "fact"},
+                  {"hours", "Previous hours withdrawn.", "fact", "retracted"}};
+    s.commit(before.id, move, 3);
+
+    auto versions = recall(s, "returns", true);
+    auto latest_id = [&](const std::string &key) -> std::string {
+        for (const auto &item : versions.at("view").at("items"))
+            if (item.at("key") == key && item.at("current").get<bool>())
+                return item.at("id").get<std::string>();
+        throw Error("missing current version of " + key);
+    };
+    auto changes = json::array({{{"source_id", hours}, {"current_id", latest_id("hours")}, {"change", "retracted"}},
+                                {{"source_id", room}, {"current_id", latest_id("room")}, {"change", "replaced"}}});
+    for (const auto *strategy : {"balanced", "recent", "lexical", "semantic", "hybrid"}) {
+        MemoryPolicy policy;
+        policy.strategy = strategy;
+        policy.query = "returns";
+        auto procedure = entry(s.recall("s", policy), "returns");
+        check(procedure.at("current") == true && procedure.at("status") == "active" &&
+                  procedure.at("source_changes") == changes, "procedure change projection mismatch");
+    }
+    auto after = admit(4);
+    check(entry(json{{"view", after.present.memory_view}}, "returns").at("source_changes") == changes,
+          "admitted procedure evidence differs from recall");
+    Proposal reopen;
+    reopen.notes = {{"hours", "The desk now closes at six.", "fact"}};
+    s.commit(after.id, reopen, 4);
+    auto latest = recall(s, "returns");
+    changes[0]["change"] = "replaced";
+    changes[0]["current_id"] = entry(latest, "hours").at("id");
+    check(entry(latest, "returns").at("source_changes") == changes, "reactivated source mislabelled");
+    s.rebuild_memory("s");
+    Store reopened(tmp.db());
+    reopened.verify("s"); // Both admission receipts must replay at their respective heads.
+    check(entry(recall(reopened, "returns"), "returns").at("source_changes") == changes,
+          "source changes lost after rebuild or restart");
+}
 void procedural_and_semantic_retrieval() {
     Temp tmp;
     Store s(tmp.db());
@@ -321,6 +385,7 @@ int main() {
         cross_connection_integrity();
         lifecycle();
         boundaries();
+        procedure_source_changes();
         procedural_and_semantic_retrieval();
         crash();
         return 0;
