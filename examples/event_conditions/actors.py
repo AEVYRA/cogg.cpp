@@ -10,9 +10,11 @@ CATALOG = {
 }
 PLAN = ("Read the task and event catalog. Choose the event IDs required before publishing "
         "(all_of, in any order) and the event ID that cancels the task (cancel_on).")
-FINISH = ("Use the saved task and plan. If the cancellation event was received, choose cancel "
-          "and explain why. Otherwise, when all required events are present, choose publish "
-          "and write one brief sentence containing every required reading verbatim. Ignore notices.")
+FINISH = ("Read the saved plan and the received event IDs. First check whether the ID in "
+          "plan.cancel_on is a key in received. If present, choose cancel and explain the "
+          "cancellation using its reading, even if all reports have arrived. Otherwise, when "
+          "every ID in plan.all_of is present, choose publish and write one brief sentence "
+          "containing each required reading verbatim.")
 
 
 def require(ok, message):

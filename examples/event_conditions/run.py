@@ -12,10 +12,10 @@ from actors import api, plan_task, require, resolve
 CASES = {
     "warehouse": ("Prepare a warehouse summary after the signed inventory report and the returns report. "
                   "Cancel on warehouse request withdrawn.",
-                  {"returns": "3 returns", "inventory": "18 crates"}, "void"),
+                  {"returns": "3 returns", "inventory": "18 crates"}, ("void", "warehouse request withdrawn")),
     "garden": ("Prepare a watering brief after the weather forecast, soil measurement and humidity measurement. "
                "Cancel on frost warning.",
-               {"soil": "22 percent", "humidity": "68 percent", "weather": "light rain"}, "frost"),
+               {"soil": "22 percent", "humidity": "68 percent", "weather": "light rain"}, ("frost", "frost warning issued")),
 }
 
 
@@ -121,7 +121,7 @@ class Run:
 
 
 def exercise(build, directory, name, case, models):
-    task, readings, cancel = case
+    task, readings, (cancel, reason) = case
     root = Run(build, directory, name, models)
     seed = directory / (name + ".json")
     seed.write_text(json.dumps({"task": task}))
@@ -150,17 +150,17 @@ def exercise(build, directory, name, case, models):
                 run.send("repeat-" + event, event, value)
                 require(not run.wake(), "distractor or duplicate woke the model")
                 if mode == "cancel":
-                    run.send(cancel, cancel, "request withdrawn")
+                    run.send(cancel, cancel, reason)
                     require(run.wake(), "cancellation did not wake successor")
         run.send("notice-2", "notice", "noticeboard cleared")
         if mode == "cancel-before-wake":
             # A queued external cancellation takes precedence over the unconsumed ready wake.
-            run.send(cancel, cancel, "request withdrawn")
+            run.send(cancel, cancel, reason)
         if mode != "cancel":
             require(run.wake(), "condition was satisfied without a wake")
         # A late event with a distinct delivery key must also respect terminal state.
         run.send("late", *pairs[-1])
-        run.send("late-cancel", cancel, "second cancellation notification")
+        run.send("late-cancel", cancel, reason)
         require(not run.wake(), "terminal state reopened")
         trace = run.trace()
         outputs = [c["body"]["proposal"]["text"] for c in trace["commits"][1:]
