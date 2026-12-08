@@ -39,6 +39,9 @@ A recalled procedure lists the sources that have been replaced or retracted as o
 the view's head. Hosts can inspect the new versions and decide whether the procedure
 still applies. See [procedure source changes](docs/MEMORY.md#procedure-source-changes).
 
+[Run the continuation example](examples/continuation/README.md) to follow one task
+through a process exit, an executor change and two possible outcomes after a desk opens.
+
 ## Core and memory improvements in v0.13
 
 `Runtime`, `RoutedRuntime` and `SelfRuntime` now share a unified attempt
