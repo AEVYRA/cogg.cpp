@@ -10,8 +10,11 @@ struct LlamaOptions {
     std::uint32_t max_output_tokens = 512;
     std::uint32_t batch_tokens = 128;
     int threads = 2;
+    int n_gpu_layers = 0; // 0 = CPU-only; >0 or -1 offloads transformer layers to GPU
+    int main_gpu = 0;     // Primary GPU device index when n_gpu_layers != 0
     bool internal_only = false; // no speech transitions
     bool allow_abstention = false; // opt in to the Outcome grammar after model calibration
+    bool allow_actions = false; // opt in to kind="action", actions[] and watch transitions
     millis timeout_ms = 30000;
     // Optional built-in llama chat template name; otherwise use model metadata.
     std::string chat_template;
@@ -30,7 +33,8 @@ struct InferenceStats {
     std::string checkpoint_detail;
 };
 
-// Single-thread-owned CPU backend. The model stays loaded across occasions.
+// Single-thread-owned local llama.cpp backend (CPU or GPU offload via n_gpu_layers).
+// The model stays loaded across occasions.
 // KV is a disposable acceleration of the canonical Present, never subject state.
 class LlamaBackend final : public Backend {
 public:

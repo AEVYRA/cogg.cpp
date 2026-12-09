@@ -44,6 +44,15 @@ void check_text(const std::string& s, std::size_t max, const char* field) {
     require(!s.empty() && s.size() <= max && s.find('\0') == std::string::npos,
             std::string("invalid ") + field);
 }
+void check_token(const std::string& s, std::size_t max, const char* field, bool allow_slash = false) {
+    check_text(s, max, field);
+    for (unsigned char ch : s) {
+        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' ||
+                        ch == '.' || ch == ':' || (allow_slash && ch == '/');
+        require(ok, std::string("invalid ") + field);
+    }
+}
 void check_time(millis now) { require(now >= 0, "negative wall clock"); }
 millis add(millis a, millis b) {
     require(b >= 0 && a <= std::numeric_limits<millis>::max() - b, "time overflow");
@@ -65,12 +74,55 @@ json limits_json(Limits l) {
     if (l.max_occasion_failures > 0) result["max_occasion_failures"] = l.max_occasion_failures;
     return result;
 }
+void validate_watch(const WatchSpec& w) {
+    check_token(w.id, 64, "watch id", false);
+    require(!w.all_of.empty() || !w.any_of.empty() || w.deadline_after_ms.has_value(),
+            "watch requires signal conditions or deadline");
+    require(w.all_of.size() <= output_limits::watch_signals &&
+            w.any_of.size() <= output_limits::watch_signals &&
+            w.cancel_on.size() <= output_limits::watch_signals,
+            "too many watch signals");
+    std::set<std::string> all_seen, any_seen, cancel_seen, positive;
+    for (const auto& sig : w.all_of) {
+        check_token(sig, 128, "watch signal", true);
+        require(all_seen.insert(sig).second, "duplicate watch all_of signal");
+        positive.insert(sig);
+    }
+    for (const auto& sig : w.any_of) {
+        check_token(sig, 128, "watch signal", true);
+        require(any_seen.insert(sig).second, "duplicate watch any_of signal");
+        positive.insert(sig);
+    }
+    for (const auto& sig : w.cancel_on) {
+        check_token(sig, 128, "watch cancel signal", true);
+        require(cancel_seen.insert(sig).second, "duplicate watch cancel_on signal");
+        require(positive.count(sig) == 0, "watch signal cannot both satisfy and cancel");
+    }
+    require(!w.deadline_after_ms || (*w.deadline_after_ms > 0 && *w.deadline_after_ms <= max_delay),
+            "watch deadline outside supported range");
+    require(w.context.is_object() && w.context.dump().size() <= 8192, "invalid watch context");
+}
 void validate(const Proposal& p) {
     validate_memory_notes(p.notes);
-    require(p.kind == "null" || p.kind == "reflection" || p.kind == "speech",
+    require(p.kind == "null" || p.kind == "reflection" || p.kind == "speech" || p.kind == "action",
             "unsupported transition kind");
     require(p.text.size() <= max_payload, "speech too large");
     require(p.kind == "speech" || p.text.empty(), "only speech may emit text");
+    require((p.kind == "action") == !p.actions.empty(),
+            p.kind == "action" ? "action transition requires actions" : "only action transitions may emit actions");
+    require(p.actions.size() <= output_limits::actions, "too many actions");
+    std::set<std::string> action_ids;
+    std::size_t actions_bytes = 0;
+    for (const auto& act : p.actions) {
+        check_token(act.id, 64, "action id", false);
+        check_token(act.tool, 128, "action tool", true);
+        require(action_ids.insert(act.id).second, "duplicate action id");
+        const auto dumped = act.arguments.dump();
+        require(act.arguments.is_object() && dumped.size() <= 16384, "invalid action arguments");
+        actions_bytes += act.id.size() + act.tool.size() + dumped.size();
+    }
+    require(actions_bytes <= max_payload, "actions payload too large");
+    if (p.watch.has_value()) validate_watch(*p.watch);
     require(p.memory.size() <= output_limits::memory_writes, "too many memory writes");
     std::set<std::string> keys;
     for (const auto& w : p.memory) {
@@ -97,12 +149,17 @@ public:
         if (sqlite3_bind_int64(s_, i, v) != SQLITE_OK) throw Error(sqlite3_errmsg(db_));
         return *this;
     }
+    Statement& bind_null(int i) {
+        if (sqlite3_bind_null(s_, i) != SQLITE_OK) throw Error(sqlite3_errmsg(db_));
+        return *this;
+    }
     bool row() {
         const int rc = sqlite3_step(s_);
         if (rc != SQLITE_ROW && rc != SQLITE_DONE) throw Error(sqlite3_errmsg(db_));
         return rc == SQLITE_ROW;
     }
     void done() { require(!row(), "unexpected SQL result"); }
+    bool is_null(int i) const { return sqlite3_column_type(s_, i) == SQLITE_NULL; }
     std::string text(int i) const {
         const auto* p = sqlite3_column_text(s_, i);
         return p ? std::string(reinterpret_cast<const char*>(p),
@@ -142,6 +199,47 @@ json prompt_temporal(const Present& present) {
     return temporal;
 }
 
+json watch_spec_json(const WatchSpec& w) {
+    validate_watch(w);
+    return {{"id", w.id}, {"all_of", w.all_of}, {"any_of", w.any_of},
+            {"cancel_on", w.cancel_on}, {"deadline_after_ms", optional_time(w.deadline_after_ms)},
+            {"context", w.context}};
+}
+WatchSpec parse_watch_spec(const json& j) {
+    require(j.is_object(), "watch must be an object");
+    const std::set<std::string> fields = {"id", "all_of", "any_of", "cancel_on", "deadline_after_ms", "context"};
+    for (const auto& [key, value] : j.items()) {
+        (void)value;
+        require(fields.count(key) != 0, "unknown watch field: " + key);
+    }
+    require(j.contains("id") && j.at("id").is_string(), "watch id required");
+    WatchSpec w;
+    w.id = j.at("id").get<std::string>();
+    auto read_signals = [&](const char* key, std::vector<std::string>& target) {
+        if (!j.contains(key)) return;
+        require(j.at(key).is_array(), std::string(key) + " must be an array");
+        for (const auto& item : j.at(key)) {
+            require(item.is_string(), std::string(key) + " items must be strings");
+            target.push_back(item.get<std::string>());
+        }
+    };
+    read_signals("all_of", w.all_of);
+    read_signals("any_of", w.any_of);
+    read_signals("cancel_on", w.cancel_on);
+    if (j.contains("deadline_after_ms") && !j.at("deadline_after_ms").is_null()) {
+        const auto& d = j.at("deadline_after_ms");
+        require(d.is_number_integer(), "watch deadline must be an integer");
+        if (d.is_number_unsigned())
+            require(d.get<std::uint64_t>() <= static_cast<std::uint64_t>(max_delay), "watch deadline overflow");
+        w.deadline_after_ms = d.get<millis>();
+    }
+    if (j.contains("context") && !j.at("context").is_null()) {
+        require(j.at("context").is_object(), "watch context must be an object");
+        w.context = j.at("context");
+    }
+    validate_watch(w);
+    return w;
+}
 json proposal_json(const Proposal& p) {
     validate(p);
     json writes = json::array();
@@ -149,11 +247,18 @@ json proposal_json(const Proposal& p) {
     json result = {{"kind", p.kind}, {"text", p.text}, {"memory", writes},
             {"wake_after_ms", optional_time(p.wake_after_ms)}};
     if (!p.notes.empty()) { result["notes"] = json::array(); for (const auto& n : p.notes) result["notes"].push_back(memory_note_json(n)); }
+    if (!p.actions.empty()) {
+        result["actions"] = json::array();
+        for (const auto& act : p.actions) {
+            result["actions"].push_back({{"id", act.id}, {"tool", act.tool}, {"arguments", act.arguments}});
+        }
+    }
+    if (p.watch.has_value()) result["watch"] = watch_spec_json(*p.watch);
     return result;
 }
 Proposal parse_proposal(const json& j) {
     require(j.is_object(), "transition must be an object");
-    const std::set<std::string> fields = {"kind", "text", "memory", "wake_after_ms", "notes"};
+    const std::set<std::string> fields = {"kind", "text", "memory", "wake_after_ms", "notes", "actions", "watch"};
     for (const auto& [key, value] : j.items()) {
         (void)value;
         require(fields.count(key) != 0, "unknown transition field: " + key);
@@ -179,6 +284,18 @@ Proposal parse_proposal(const json& j) {
     if (j.contains("notes")) {
         require(j.at("notes").is_array(), "notes must be an array");
         for (const auto& n : j.at("notes")) p.notes.push_back(parse_memory_note(n));
+    }
+    if (j.contains("actions") && !j.at("actions").is_null()) {
+        require(j.at("actions").is_array(), "actions must be an array");
+        for (const auto& act : j.at("actions")) {
+            require(act.is_object() && act.size() == 3 && act.contains("id") && act.contains("tool") &&
+                    act.contains("arguments") && act.at("id").is_string() && act.at("tool").is_string() &&
+                    act.at("arguments").is_object(), "invalid action call");
+            p.actions.push_back({act.at("id").get<std::string>(), act.at("tool").get<std::string>(), act.at("arguments")});
+        }
+    }
+    if (j.contains("watch") && !j.at("watch").is_null()) {
+        p.watch = parse_watch_spec(j.at("watch"));
     }
     validate(p); return p;
 }
@@ -273,6 +390,51 @@ struct Store::Impl {
                 {"granted_after_ms", granted ? json(*granted - now) : json(nullptr)},
                 {"reasons", reasons}, {"budget", b}};
     }
+    bool has_table(const char* name) {
+        Statement t(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?");
+        t.bind(1, std::string(name));
+        t.row();
+        return t.number(0) == 1;
+    }
+    std::string register_watch(const std::string& subject, const WatchSpec& spec,
+                               const std::string& origin_commit, const std::string& source,
+                               millis now, bool allow_supersede) {
+        const auto spec_json = watch_spec_json(spec);
+        Statement existing(db, "SELECT record_id,body FROM watches WHERE subject=? AND watch_id=? AND status='active'");
+        existing.bind(1, subject).bind(2, spec.id);
+        if (existing.row()) {
+            if (!allow_supersede) {
+                const auto eb = json::parse(existing.text(1));
+                if (eb.at("spec") == spec_json) return existing.text(0);
+                throw Conflict("active watch id already exists");
+            }
+            Statement sup(db, "UPDATE watches SET status='superseded',settled_at=? WHERE record_id=? AND status='active'");
+            sup.bind(1, now).bind(2, existing.text(0)).done();
+        }
+        std::int64_t baseline_seq = 0;
+        {
+            Statement bq(db, "SELECT COALESCE(MAX(seq),0) FROM signals WHERE subject=?");
+            bq.bind(1, subject);
+            bq.row();
+            baseline_seq = bq.number(0);
+        }
+        std::optional<millis> deadline_at;
+        if (spec.deadline_after_ms.has_value()) {
+            deadline_at = add(now, *spec.deadline_after_ms);
+        }
+        json body = {{"schema", "cogg:watch/v1"}, {"nonce", random_id()}, {"subject", subject},
+                     {"watch_id", spec.id}, {"source", source}, {"origin_commit", origin_commit},
+                     {"baseline_seq", baseline_seq}, {"created_at", now},
+                     {"deadline_at", optional_time(deadline_at)}, {"spec", spec_json}};
+        const auto rec_id = hash(body);
+        Statement ins(db, "INSERT INTO watches(record_id,subject,watch_id,origin_commit,created_at,deadline_at,status,settled_at,settled_occasion,body) "
+                          "VALUES(?,?,?,?,?,?,'active',NULL,NULL,?)");
+        ins.bind(1, rec_id).bind(2, subject).bind(3, spec.id).bind(4, origin_commit).bind(5, now);
+        if (deadline_at.has_value()) ins.bind(6, *deadline_at);
+        else ins.bind_null(6);
+        ins.bind(7, body.dump()).done();
+        return rec_id;
+    }
     json schedule(const std::string& subject, millis observed) {
         const auto s = snapshot(subject);
         Statement time(db, "SELECT accounting_wall FROM subjects WHERE id=?");
@@ -280,6 +442,7 @@ struct Store::Impl {
         const auto accounting = std::max(observed, time.number(0));
         const auto b = budget(subject, config(subject), accounting);
         json occasion = nullptr;
+        const bool watches_present = has_table("watches");
         // A queued wake is still a physical deadline after a wall-clock rollback.
         Statement q(db, "SELECT id,kind,body FROM occasions WHERE subject=? AND consumed IS NULL "
                         "AND (kind!='scheduled' OR (parent=? AND ? >= ?)) ORDER BY seq LIMIT 1");
@@ -288,14 +451,45 @@ struct Store::Impl {
         if (q.row()) {
             const auto e = event(q.text(0));
             occasion = {{"id", q.text(0)}, {"kind", q.text(1)}, {"payload", e.at("payload")}};
-        } else if (s.wake_at && observed >= *s.wake_at) {
+        }
+        if (occasion.is_null() && watches_present) {
+            Statement wq(db, "SELECT record_id,watch_id,origin_commit,deadline_at,body FROM watches "
+                             "WHERE subject=? AND status='active' AND deadline_at IS NOT NULL AND deadline_at<=? "
+                             "ORDER BY deadline_at,seq LIMIT 1");
+            wq.bind(1, subject).bind(2, observed);
+            if (wq.row()) {
+                const auto wb = json::parse(wq.text(4));
+                occasion = {{"id", nullptr}, {"kind", "watch_expired"},
+                            {"payload", {{"watch_id", wq.text(1)}, {"record_id", wq.text(0)},
+                                         {"origin_commit", wq.text(2)}, {"deadline_at", wq.number(3)},
+                                         {"context", wb.at("spec").at("context")}}}};
+            }
+        }
+        if (occasion.is_null() && s.wake_at && observed >= *s.wake_at) {
             occasion = {{"id", nullptr}, {"kind", "scheduled"}, {"payload", {{"due_at", *s.wake_at}}}};
         }
         std::string status;
         std::optional<millis> eligible;
         if (occasion.is_null()) {
-            status = s.wake_at ? "sleeping" : "waiting_external";
-            if (s.wake_at) eligible = std::max(*s.wake_at, b.at("eligible_at").get<millis>());
+            std::int64_t active_watch_count = 0;
+            std::optional<millis> next_watch_deadline;
+            if (watches_present) {
+                Statement aw(db, "SELECT count(*),MIN(deadline_at) FROM watches WHERE subject=? AND status='active'");
+                aw.bind(1, subject);
+                aw.row();
+                active_watch_count = aw.number(0);
+                if (!aw.is_null(1)) next_watch_deadline = aw.number(1);
+            }
+            status = s.wake_at ? "sleeping" : (active_watch_count > 0 ? "watching" : "waiting_external");
+            std::optional<millis> earliest_timer = s.wake_at;
+            if (next_watch_deadline.has_value()) {
+                earliest_timer = earliest_timer.has_value()
+                    ? std::min(*earliest_timer, *next_watch_deadline)
+                    : *next_watch_deadline;
+            }
+            if (earliest_timer.has_value()) {
+                eligible = std::max(*earliest_timer, b.at("eligible_at").get<millis>());
+            }
         } else {
             eligible = b.at("eligible_at").get<millis>();
             status = b.at("quota_at").get<millis>() > accounting ? "budget_exhausted" :
@@ -391,6 +585,39 @@ CREATE TABLE IF NOT EXISTS occasion_failures(
  attempt TEXT PRIMARY KEY REFERENCES attempts(id),
  occasion TEXT NOT NULL REFERENCES occasions(id), reason TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS occasion_failures_occasion ON occasion_failures(occasion);
+CREATE TABLE IF NOT EXISTS effect_receipts(
+ id TEXT PRIMARY KEY,
+ subject TEXT NOT NULL REFERENCES subjects(id),
+ commit_id TEXT NOT NULL REFERENCES commits(id),
+ action_id TEXT NOT NULL,
+ tool TEXT NOT NULL,
+ executed_at INTEGER NOT NULL,
+ body TEXT NOT NULL,
+ UNIQUE(subject,commit_id,action_id));
+CREATE INDEX IF NOT EXISTS effect_receipts_commit ON effect_receipts(subject,commit_id);
+CREATE TABLE IF NOT EXISTS signals(
+ seq INTEGER PRIMARY KEY AUTOINCREMENT,
+ id TEXT NOT NULL UNIQUE,
+ subject TEXT NOT NULL REFERENCES subjects(id),
+ signal_key TEXT NOT NULL,
+ dedup_key TEXT NOT NULL,
+ observed_at INTEGER NOT NULL,
+ body TEXT NOT NULL,
+ UNIQUE(subject,dedup_key));
+CREATE INDEX IF NOT EXISTS signals_subject_key ON signals(subject,signal_key,seq);
+CREATE TABLE IF NOT EXISTS watches(
+ seq INTEGER PRIMARY KEY AUTOINCREMENT,
+ record_id TEXT NOT NULL UNIQUE,
+ subject TEXT NOT NULL REFERENCES subjects(id),
+ watch_id TEXT NOT NULL,
+ origin_commit TEXT NOT NULL REFERENCES commits(id),
+ created_at INTEGER NOT NULL,
+ deadline_at INTEGER,
+ status TEXT NOT NULL,
+ settled_at INTEGER,
+ settled_occasion TEXT REFERENCES occasions(id),
+ body TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS watches_subject_status ON watches(subject,status,seq);
 PRAGMA user_version=5;
 )SQL");
     detail::memory_schema(db);
@@ -441,8 +668,18 @@ std::optional<Attempt> Store::admit(const std::string& subject, const std::strin
     const auto observed = now;
     now = decision.at("accounting_at").get<millis>();
     auto selected = decision.at("occasion");
-    if (selected.at("id").is_null())
-        selected["id"] = impl_->enqueue(s, "wake:" + s.head, "scheduled", selected.at("payload"), observed);
+    if (selected.at("id").is_null()) {
+        if (selected.at("kind") == "watch_expired") {
+            const auto rec_id = selected.at("payload").at("record_id").get<std::string>();
+            const auto occ_id = impl_->enqueue(s, "watch:" + rec_id, "watch_expired", selected.at("payload"), observed);
+            Statement settle_w(db, "UPDATE watches SET status='expired',settled_at=?,settled_occasion=? WHERE record_id=? AND status='active'");
+            settle_w.bind(1, now).bind(2, occ_id).bind(3, rec_id).done();
+            require(sqlite3_changes(db) == 1, "expired watch settlement failed");
+            selected["id"] = occ_id;
+        } else {
+            selected["id"] = impl_->enqueue(s, "wake:" + s.head, "scheduled", selected.at("payload"), observed);
+        }
+    }
     Occasion o{selected.at("id").get<std::string>(), selected.at("kind").get<std::string>(), selected.at("payload")};
     auto temporal = json{{"clock", impl_->clock(subject)}, {"coordinate", s.tick},
                          {"admission", decision}, {"previous_wake", nullptr}};
@@ -563,6 +800,9 @@ Snapshot Store::commit_locked(const std::string& attempt, const Proposal& propos
     settled.bind(1, attempt).done();
     Statement obsolete(db, "UPDATE attempts SET status='superseded' WHERE subject=? AND parent=? AND status='reserved'");
     obsolete.bind(1, subject).bind(2, s.head).done();
+    if (disposition.is_null() && proposal.watch.has_value()) {
+        impl_->register_watch(subject, *proposal.watch, id, "proposal", now, true);
+    }
     return Snapshot{subject, tick, id, memory, wake, wake ? "sleeping" : "waiting_external"};
 }
 std::string Store::abstain(const std::string& attempt, const Abstention& outcome, const json& provider) {
@@ -707,6 +947,25 @@ json Store::timeline(const std::string& subject) {
     Statement e(db, "SELECT id,body,consumed FROM occasions WHERE subject=? ORDER BY seq"); e.bind(1, subject);
     while (e.row()) result["occasions"].push_back({{"id", e.text(0)}, {"body", json::parse(e.text(1))},
                                                 {"consumed", e.text(2)}});
+    if (impl_->has_table("effect_receipts")) {
+        result["effects"] = json::array();
+        Statement er(db, "SELECT id,body FROM effect_receipts WHERE subject=? ORDER BY executed_at,id");
+        er.bind(1, subject);
+        while (er.row()) result["effects"].push_back({{"id", er.text(0)}, {"body", json::parse(er.text(1))}});
+    }
+    if (impl_->has_table("watches")) {
+        result["watches"] = json::array();
+        Statement wr(db, "SELECT record_id,status,settled_at,settled_occasion,body FROM watches WHERE subject=? ORDER BY seq");
+        wr.bind(1, subject);
+        while (wr.row()) {
+            result["watches"].push_back({
+                {"record_id", wr.text(0)}, {"status", wr.text(1)},
+                {"settled_at", wr.is_null(2) ? json(nullptr) : json(wr.number(2))},
+                {"settled_occasion", wr.is_null(3) ? json(nullptr) : json(wr.text(3))},
+                {"body", json::parse(wr.text(4))}
+            });
+        }
+    }
     tx.commit(); return result;
 }
 json Store::request_trace(const std::string& subject, const std::string& key, std::size_t limit) {
@@ -838,6 +1097,7 @@ void Store::verify_impl(const std::string& subject, bool compare_memory_index) {
                         static_cast<std::int64_t>(d.at("failures").size()) == cap &&
                         d.at("failures").back() == aid, "disposition integrity failure");
                 require(b.at("emission").is_null() && p.kind == "null" && p.memory.empty() && p.notes.empty() &&
+                        p.actions.empty() && !p.watch.has_value() &&
                         b.at("inference_elapsed_ms").is_null(), "disposition carries transition content");
                 std::set<std::string> listed;
                 for (const auto& id : d.at("failures")) {
@@ -946,6 +1206,107 @@ void Store::verify_impl(const std::string& subject, bool compare_memory_index) {
             require(f.text(1) == f.text(2) && (f.text(3) == "failed" ||
                     (f.text(3) == "committed" && disposed.count(f.text(0)) == 1)),
                     "occasion failure index mismatch");
+    }
+    if (impl_->has_table("effect_receipts")) {
+        std::map<std::string, json> verified_effects;
+        Statement eff_q(db, "SELECT id,commit_id,action_id,tool,executed_at,body FROM effect_receipts WHERE subject=?");
+        eff_q.bind(1, subject);
+        while (eff_q.row()) {
+            const auto eb = json::parse(eff_q.text(5));
+            require(eb.is_object() && eb.size() == 8 && hash(eb) == eff_q.text(0) &&
+                    eb.value("schema", "") == "cogg:effect/v1" && eb.at("subject") == subject &&
+                    eb.at("commit") == eff_q.text(1) && eb.at("action_id") == eff_q.text(2) &&
+                    eb.at("tool") == eff_q.text(3) && eb.at("executed_at") == eff_q.number(4) &&
+                    eff_q.number(4) >= 0 && (eb.at("status") == "ok" || eb.at("status") == "error") &&
+                    chain.count(eff_q.text(1)) == 1 && chain.at(eff_q.text(1)) > 0,
+                    "effect receipt integrity failure");
+            const auto cb = record(eff_q.text(1));
+            const auto cp = parse_proposal(cb.at("proposal"));
+            require(cp.kind == "action", "effect receipt references non-action commit");
+            bool matched_call = false;
+            for (const auto& act : cp.actions) {
+                if (act.id == eff_q.text(2) && act.tool == eff_q.text(3)) { matched_call = true; break; }
+            }
+            require(matched_call, "effect receipt references uncommitted action call");
+            verified_effects.emplace(eff_q.text(0), eb);
+        }
+        Statement ar_q(db, "SELECT body FROM occasions WHERE subject=? AND kind='action_result'");
+        ar_q.bind(1, subject);
+        while (ar_q.row()) {
+            const auto ob = json::parse(ar_q.text(0));
+            const auto& pl = ob.at("payload");
+            require(pl.is_object() && pl.contains("commit") && pl.contains("results") &&
+                    pl.at("commit").is_string() && pl.at("results").is_array() &&
+                    chain.count(pl.at("commit").get<std::string>()) == 1,
+                    "action_result occasion payload mismatch");
+            for (const auto& item : pl.at("results")) {
+                require(item.is_object() && item.contains("receipt") && item.at("receipt").is_string(),
+                        "action_result entry missing receipt");
+                const auto rid = item.at("receipt").get<std::string>();
+                const auto it = verified_effects.find(rid);
+                require(it != verified_effects.end() &&
+                        it->second.at("commit") == pl.at("commit") &&
+                        it->second.at("action_id") == item.at("action_id") &&
+                        it->second.at("tool") == item.at("tool") &&
+                        it->second.at("status") == item.at("status") &&
+                        it->second.at("output") == item.at("output"),
+                        "action_result receipt provenance mismatch");
+            }
+        }
+    }
+    if (impl_->has_table("signals")) {
+        Statement sig_q(db, "SELECT id,signal_key,dedup_key,observed_at,body FROM signals WHERE subject=? ORDER BY seq");
+        sig_q.bind(1, subject);
+        while (sig_q.row()) {
+            const auto sb = json::parse(sig_q.text(4));
+            require(sb.is_object() && sb.size() == 6 && hash(sb) == sig_q.text(0) &&
+                    sb.value("schema", "") == "cogg:signal/v1" && sb.at("subject") == subject &&
+                    sb.at("signal_key") == sig_q.text(1) && sb.at("dedup_key") == sig_q.text(2) &&
+                    sb.at("observed_at") == sig_q.number(3) && sig_q.number(3) >= 0 &&
+                    sb.contains("payload"), "signal record integrity failure");
+        }
+    }
+    if (impl_->has_table("watches")) {
+        std::set<std::string> active_watch_ids;
+        Statement wat_q(db, "SELECT record_id,watch_id,origin_commit,created_at,deadline_at,status,settled_at,settled_occasion,body "
+                            "FROM watches WHERE subject=? ORDER BY seq");
+        wat_q.bind(1, subject);
+        while (wat_q.row()) {
+            const auto wb = json::parse(wat_q.text(8));
+            const auto w_status = wat_q.text(5);
+            require(wb.is_object() && wb.size() == 10 && hash(wb) == wat_q.text(0) &&
+                    wb.value("schema", "") == "cogg:watch/v1" && wb.at("nonce").is_string() &&
+                    wb.at("subject") == subject &&
+                    wb.at("watch_id") == wat_q.text(1) && wb.at("origin_commit") == wat_q.text(2) &&
+                    wb.at("created_at") == wat_q.number(3) && wat_q.number(3) >= 0 &&
+                    (wb.at("source") == "proposal" || wb.at("source") == "host") &&
+                    wb.at("baseline_seq").is_number_integer() && wb.at("baseline_seq").get<std::int64_t>() >= 0 &&
+                    chain.count(wat_q.text(2)) == 1, "watch record integrity failure");
+            const auto parsed_spec = parse_watch_spec(wb.at("spec"));
+            require(parsed_spec.id == wat_q.text(1), "watch spec id mismatch");
+            if (wat_q.is_null(4)) require(wb.at("deadline_at").is_null(), "watch deadline nullability mismatch");
+            else require(wb.at("deadline_at") == wat_q.number(4), "watch deadline value mismatch");
+            require(w_status == "active" || w_status == "satisfied" || w_status == "cancelled" ||
+                    w_status == "expired" || w_status == "superseded", "unknown watch status");
+            if (w_status == "active") {
+                require(active_watch_ids.insert(wat_q.text(1)).second, "duplicate active watch id");
+                require(wat_q.is_null(6) && wat_q.is_null(7), "active watch carries settlement");
+            } else {
+                require(!wat_q.is_null(6) && wat_q.number(6) >= wat_q.number(3), "settled watch missing timestamp");
+                if (w_status == "satisfied" || w_status == "expired") {
+                    require(!wat_q.is_null(7), "satisfied or expired watch missing occasion");
+                }
+                if (!wat_q.is_null(7)) {
+                    const auto occ_body = impl_->event(wat_q.text(7));
+                    require(occ_body.at("subject") == subject, "watch settled with foreign occasion");
+                }
+            }
+            if (wb.at("source") == "proposal") {
+                const auto cb = record(wat_q.text(2));
+                require(cb.at("tick").get<std::int64_t>() > 0 && cb.at("proposal").contains("watch") &&
+                        cb.at("proposal").at("watch") == wb.at("spec"), "proposal watch provenance mismatch");
+            }
+        }
     }
     Statement accounting(db, "SELECT accounting_wall FROM subjects WHERE id=?");
     accounting.bind(1, subject); accounting.row();
@@ -1175,6 +1536,329 @@ void Store::rebuild_memory(const std::string& subject) {
     Transaction tx(impl_->db);
     detail::memory_rebuild(impl_->db, subject);
     tx.commit(); verify(subject);
+}
+std::optional<EffectReceipt> Store::find_effect(const std::string& subject, const std::string& commit_id,
+                                                const std::string& action_id) {
+    check_text(subject, 128, "subject");
+    check_text(commit_id, 64, "commit id");
+    check_token(action_id, 64, "action id", false);
+    Transaction tx(impl_->db, false);
+    (void)impl_->snapshot(subject);
+    if (!impl_->has_table("effect_receipts")) { tx.commit(); return std::nullopt; }
+    Statement q(impl_->db, "SELECT id,tool,executed_at,body FROM effect_receipts WHERE subject=? AND commit_id=? AND action_id=?");
+    q.bind(1, subject).bind(2, commit_id).bind(3, action_id);
+    if (!q.row()) { tx.commit(); return std::nullopt; }
+    const auto b = json::parse(q.text(3));
+    require(hash(b) == q.text(0), "effect receipt hash mismatch");
+    EffectReceipt out{q.text(0), subject, commit_id, action_id, q.text(1),
+                      b.at("status").get<std::string>(), b.at("output"), q.number(2)};
+    tx.commit();
+    return out;
+}
+EffectReceipt Store::record_effect(const std::string& subject, const std::string& commit_id,
+                                   const std::string& action_id, const std::string& status,
+                                   const json& output, millis now) {
+    check_time(now);
+    check_text(subject, 128, "subject");
+    check_text(commit_id, 64, "commit id");
+    check_token(action_id, 64, "action id", false);
+    require(status == "ok" || status == "error", "invalid effect status");
+    require(output.dump().size() <= 6144, "effect output exceeds 6144-byte limit");
+    auto* db = impl_->db;
+    Transaction tx(db);
+    (void)impl_->snapshot(subject);
+    const auto cb = record(commit_id);
+    require(cb.at("subject") == subject && cb.at("tick").get<std::int64_t>() > 0,
+            "effect commit does not belong to subject");
+    const auto proposal = parse_proposal(cb.at("proposal"));
+    require(proposal.kind == "action", "effect commit is not an action transition");
+    std::string matched_tool;
+    for (const auto& act : proposal.actions) {
+        if (act.id == action_id) { matched_tool = act.tool; break; }
+    }
+    require(!matched_tool.empty(), "uncommitted action id");
+    Statement existing(db, "SELECT id,executed_at,body FROM effect_receipts WHERE subject=? AND commit_id=? AND action_id=?");
+    existing.bind(1, subject).bind(2, commit_id).bind(3, action_id);
+    if (existing.row()) {
+        const auto eb = json::parse(existing.text(2));
+        require(hash(eb) == existing.text(0), "effect receipt hash mismatch");
+        require(eb.at("status") == status && eb.at("output") == output,
+                "conflicting effect receipt already recorded");
+        tx.commit();
+        return EffectReceipt{existing.text(0), subject, commit_id, action_id, matched_tool,
+                             status, output, existing.number(1)};
+    }
+    json body = {{"schema", "cogg:effect/v1"}, {"subject", subject}, {"commit", commit_id},
+                 {"action_id", action_id}, {"tool", matched_tool}, {"status", status},
+                 {"output", output}, {"executed_at", now}};
+    const auto id = hash(body);
+    Statement ins(db, "INSERT INTO effect_receipts(id,subject,commit_id,action_id,tool,executed_at,body) VALUES(?,?,?,?,?,?,?)");
+    ins.bind(1, id).bind(2, subject).bind(3, commit_id).bind(4, action_id)
+       .bind(5, matched_tool).bind(6, now).bind(7, body.dump()).done();
+    tx.commit();
+    return EffectReceipt{id, subject, commit_id, action_id, matched_tool, status, output, now};
+}
+std::optional<PendingActions> Store::pending_actions(const std::string& subject) {
+    check_text(subject, 128, "subject");
+    auto* db = impl_->db;
+    Transaction tx(db, false);
+    const auto snap = impl_->snapshot(subject);
+    if (snap.tick == 0) { tx.commit(); return std::nullopt; }
+    const auto cb = record(snap.head);
+    const auto proposal = parse_proposal(cb.at("proposal"));
+    if (proposal.kind != "action") { tx.commit(); return std::nullopt; }
+    Statement submitted(db, "SELECT count(*) FROM occasions WHERE subject=? AND key=?");
+    submitted.bind(1, subject).bind(2, "action:" + snap.head);
+    submitted.row();
+    if (submitted.number(0) > 0) { tx.commit(); return std::nullopt; }
+    PendingActions out;
+    out.commit_id = snap.head;
+    out.tick = snap.tick;
+    out.actions = proposal.actions;
+    if (impl_->has_table("effect_receipts")) {
+        Statement eq(db, "SELECT id,action_id,tool,executed_at,body FROM effect_receipts WHERE subject=? AND commit_id=?");
+        eq.bind(1, subject).bind(2, snap.head);
+        while (eq.row()) {
+            const auto eb = json::parse(eq.text(4));
+            require(hash(eb) == eq.text(0), "effect receipt hash mismatch");
+            out.completed.push_back(EffectReceipt{
+                eq.text(0), subject, snap.head, eq.text(1), eq.text(2),
+                eb.at("status").get<std::string>(), eb.at("output"), eq.number(3)
+            });
+        }
+    }
+    tx.commit();
+    return out;
+}
+std::string Store::submit_action_results(const std::string& subject, const std::string& commit_id, millis now) {
+    check_time(now);
+    check_text(subject, 128, "subject");
+    check_text(commit_id, 64, "commit id");
+    auto* db = impl_->db;
+    Transaction tx(db);
+    const auto snap = impl_->snapshot(subject);
+    const auto cb = record(commit_id);
+    require(cb.at("subject") == subject && cb.at("tick").get<std::int64_t>() > 0,
+            "action commit does not belong to subject");
+    const auto proposal = parse_proposal(cb.at("proposal"));
+    require(proposal.kind == "action", "commit is not an action transition");
+    json results = json::array();
+    for (const auto& act : proposal.actions) {
+        Statement eq(db, "SELECT id,body FROM effect_receipts WHERE subject=? AND commit_id=? AND action_id=?");
+        eq.bind(1, subject).bind(2, commit_id).bind(3, act.id);
+        require(eq.row(), "incomplete action receipts for " + act.id);
+        const auto eb = json::parse(eq.text(1));
+        require(hash(eb) == eq.text(0), "effect receipt hash mismatch");
+        results.push_back({
+            {"receipt", eq.text(0)}, {"action_id", act.id}, {"tool", act.tool},
+            {"status", eb.at("status")}, {"output", eb.at("output")}
+        });
+    }
+    json payload = {{"commit", commit_id}, {"results", results}};
+    require(payload.dump().size() <= max_payload, "action results payload too large");
+    const auto occ_id = impl_->enqueue(snap, "action:" + commit_id, "action_result", payload, now);
+    tx.commit();
+    return occ_id;
+}
+std::string Store::watch(const std::string& subject, const WatchSpec& spec, millis now) {
+    check_time(now);
+    check_text(subject, 128, "subject");
+    Transaction tx(impl_->db);
+    const auto snap = impl_->snapshot(subject);
+    const auto rec_id = impl_->register_watch(subject, spec, snap.head, "host", now, false);
+    tx.commit();
+    return rec_id;
+}
+bool Store::cancel_watch(const std::string& subject, const std::string& watch_id, millis now, bool emit_occasion) {
+    check_time(now);
+    check_text(subject, 128, "subject");
+    check_token(watch_id, 64, "watch id", false);
+    auto* db = impl_->db;
+    Transaction tx(db);
+    const auto snap = impl_->snapshot(subject);
+    Statement q(db, "SELECT record_id,origin_commit,body FROM watches WHERE subject=? AND watch_id=? AND status='active'");
+    q.bind(1, subject).bind(2, watch_id);
+    if (!q.row()) { tx.commit(); return false; }
+    const auto rec_id = q.text(0);
+    const auto origin_commit = q.text(1);
+    const auto wb = json::parse(q.text(2));
+    if (emit_occasion) {
+        const json payload = {{"watch_id", watch_id}, {"record_id", rec_id}, {"origin_commit", origin_commit},
+                              {"reason", "host_cancelled"}, {"context", wb.at("spec").at("context")}};
+        const auto occ_id = impl_->enqueue(snap, "watch:" + rec_id, "watch_cancelled", payload, now);
+        Statement upd(db, "UPDATE watches SET status='cancelled',settled_at=?,settled_occasion=? WHERE record_id=? AND status='active'");
+        upd.bind(1, now).bind(2, occ_id).bind(3, rec_id).done();
+    } else {
+        Statement upd(db, "UPDATE watches SET status='cancelled',settled_at=? WHERE record_id=? AND status='active'");
+        upd.bind(1, now).bind(2, rec_id).done();
+    }
+    tx.commit();
+    return true;
+}
+json Store::active_watches(const std::string& subject) {
+    check_text(subject, 128, "subject");
+    auto* db = impl_->db;
+    Transaction tx(db, false);
+    (void)impl_->snapshot(subject);
+    json out = json::array();
+    if (impl_->has_table("watches")) {
+        Statement q(db, "SELECT record_id,body FROM watches WHERE subject=? AND status='active' ORDER BY seq");
+        q.bind(1, subject);
+        while (q.row()) {
+            auto b = json::parse(q.text(1));
+            require(hash(b) == q.text(0), "watch hash mismatch");
+            out.push_back({{"record_id", q.text(0)}, {"body", std::move(b)}});
+        }
+    }
+    tx.commit();
+    return out;
+}
+SignalResult Store::deliver_signal(const std::string& subject, const std::string& signal_key,
+                                   const std::string& dedup_key, const json& payload, millis now) {
+    check_time(now);
+    check_text(subject, 128, "subject");
+    check_token(signal_key, 128, "signal key", true);
+    check_text(dedup_key, 200, "signal dedup key");
+    require(payload.dump().size() <= 16384, "signal payload exceeds 16384-byte limit");
+    auto* db = impl_->db;
+    Transaction tx(db);
+    const auto snap = impl_->snapshot(subject);
+    Statement old(db, "SELECT id,body FROM signals WHERE subject=? AND dedup_key=?");
+    old.bind(1, subject).bind(2, dedup_key);
+    if (old.row()) {
+        const auto ob = json::parse(old.text(1));
+        require(ob.at("signal_key") == signal_key && ob.at("payload") == payload,
+                "signal dedup key reused with different content");
+        tx.commit();
+        return SignalResult{old.text(0), true, {}};
+    }
+    json sig_body = {{"schema", "cogg:signal/v1"}, {"subject", subject}, {"signal_key", signal_key},
+                     {"dedup_key", dedup_key}, {"payload", payload}, {"observed_at", now}};
+    const auto sig_id = hash(sig_body);
+    Statement ins(db, "INSERT INTO signals(id,subject,signal_key,dedup_key,observed_at,body) VALUES(?,?,?,?,?,?)");
+    ins.bind(1, sig_id).bind(2, subject).bind(3, signal_key).bind(4, dedup_key)
+       .bind(5, now).bind(6, sig_body.dump()).done();
+
+    SignalResult result{sig_id, false, {}};
+    struct ActiveRow {
+        std::string rec_id;
+        std::string origin_commit;
+        std::optional<millis> deadline_at;
+        json body;
+    };
+    std::vector<ActiveRow> active;
+    {
+        Statement wq(db, "SELECT record_id,origin_commit,deadline_at,body FROM watches WHERE subject=? AND status='active' ORDER BY seq");
+        wq.bind(1, subject);
+        while (wq.row()) {
+            std::optional<millis> dl;
+            if (!wq.is_null(2)) dl = wq.number(2);
+            active.push_back(ActiveRow{wq.text(0), wq.text(1), dl, json::parse(wq.text(3))});
+        }
+    }
+    for (const auto& w : active) {
+        const auto spec = parse_watch_spec(w.body.at("spec"));
+        if (w.deadline_at.has_value() && *w.deadline_at <= now) {
+            const json exp_payload = {{"watch_id", spec.id}, {"record_id", w.rec_id},
+                                      {"origin_commit", w.origin_commit}, {"deadline_at", *w.deadline_at},
+                                      {"context", spec.context}};
+            const auto occ_id = impl_->enqueue(snap, "watch:" + w.rec_id, "watch_expired", exp_payload, now);
+            Statement upd(db, "UPDATE watches SET status='expired',settled_at=?,settled_occasion=? WHERE record_id=? AND status='active'");
+            upd.bind(1, now).bind(2, occ_id).bind(3, w.rec_id).done();
+            result.triggered_occasions.push_back(occ_id);
+            continue;
+        }
+        const auto baseline = w.body.at("baseline_seq").get<std::int64_t>();
+        std::set<std::string> seen_keys;
+        std::map<std::string, json> latest_payload;
+        Statement sq(db, "SELECT signal_key,body FROM signals WHERE subject=? AND seq>? ORDER BY seq");
+        sq.bind(1, subject).bind(2, baseline);
+        while (sq.row()) {
+            const auto sb = json::parse(sq.text(1));
+            seen_keys.insert(sq.text(0));
+            latest_payload[sq.text(0)] = sb.at("payload");
+        }
+        std::string cancel_trigger;
+        for (const auto& c : spec.cancel_on) {
+            if (seen_keys.count(c) != 0) { cancel_trigger = c; break; }
+        }
+        if (!cancel_trigger.empty()) {
+            const json can_payload = {{"watch_id", spec.id}, {"record_id", w.rec_id},
+                                      {"origin_commit", w.origin_commit}, {"reason", "cancel_signal"},
+                                      {"trigger_signal", cancel_trigger},
+                                      {"signal_payload", latest_payload.at(cancel_trigger)},
+                                      {"context", spec.context}};
+            const auto occ_id = impl_->enqueue(snap, "watch:" + w.rec_id, "watch_cancelled", can_payload, now);
+            Statement upd(db, "UPDATE watches SET status='cancelled',settled_at=?,settled_occasion=? WHERE record_id=? AND status='active'");
+            upd.bind(1, now).bind(2, occ_id).bind(3, w.rec_id).done();
+            result.triggered_occasions.push_back(occ_id);
+            continue;
+        }
+        if (spec.all_of.empty() && spec.any_of.empty()) continue;
+        const bool all_ok = std::all_of(spec.all_of.begin(), spec.all_of.end(),
+                                        [&](const std::string& k) { return seen_keys.count(k) != 0; });
+        const bool any_ok = spec.any_of.empty() ||
+                            std::any_of(spec.any_of.begin(), spec.any_of.end(),
+                                        [&](const std::string& k) { return seen_keys.count(k) != 0; });
+        if (all_ok && any_ok) {
+            json matched = json::object();
+            for (const auto& k : spec.all_of) matched[k] = latest_payload.at(k);
+            for (const auto& k : spec.any_of) {
+                if (seen_keys.count(k) != 0) matched[k] = latest_payload.at(k);
+            }
+            if (matched.dump().size() > 32768) {
+                json compact = json::object();
+                for (const auto& [k, unused] : matched.items()) {
+                    (void)unused;
+                    compact[k] = {{"truncated", true}};
+                }
+                matched = std::move(compact);
+            }
+            const json sat_payload = {{"watch_id", spec.id}, {"record_id", w.rec_id},
+                                      {"origin_commit", w.origin_commit}, {"signals", matched},
+                                      {"context", spec.context}};
+            const auto occ_id = impl_->enqueue(snap, "watch:" + w.rec_id, "watch_satisfied", sat_payload, now);
+            Statement upd(db, "UPDATE watches SET status='satisfied',settled_at=?,settled_occasion=? WHERE record_id=? AND status='active'");
+            upd.bind(1, now).bind(2, occ_id).bind(3, w.rec_id).done();
+            result.triggered_occasions.push_back(occ_id);
+        }
+    }
+    tx.commit();
+    return result;
+}
+std::vector<std::string> Store::sweep_watches(const std::string& subject, millis now) {
+    check_time(now);
+    check_text(subject, 128, "subject");
+    auto* db = impl_->db;
+    Transaction tx(db);
+    const auto snap = impl_->snapshot(subject);
+    std::vector<std::string> expired;
+    struct DueRow {
+        std::string rec_id;
+        std::string origin_commit;
+        millis deadline_at;
+        json body;
+    };
+    std::vector<DueRow> due;
+    {
+        Statement wq(db, "SELECT record_id,origin_commit,deadline_at,body FROM watches "
+                         "WHERE subject=? AND status='active' AND deadline_at IS NOT NULL AND deadline_at<=? "
+                         "ORDER BY deadline_at,seq");
+        wq.bind(1, subject).bind(2, now);
+        while (wq.row()) due.push_back(DueRow{wq.text(0), wq.text(1), wq.number(2), json::parse(wq.text(3))});
+    }
+    for (const auto& w : due) {
+        const auto spec = parse_watch_spec(w.body.at("spec"));
+        const json payload = {{"watch_id", spec.id}, {"record_id", w.rec_id},
+                              {"origin_commit", w.origin_commit}, {"deadline_at", w.deadline_at},
+                              {"context", spec.context}};
+        const auto occ_id = impl_->enqueue(snap, "watch:" + w.rec_id, "watch_expired", payload, now);
+        Statement upd(db, "UPDATE watches SET status='expired',settled_at=?,settled_occasion=? WHERE record_id=? AND status='active'");
+        upd.bind(1, now).bind(2, occ_id).bind(3, w.rec_id).done();
+        expired.push_back(occ_id);
+    }
+    tx.commit();
+    return expired;
 }
 millis wall_now() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(

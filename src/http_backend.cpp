@@ -67,7 +67,7 @@ For a created occasion, preserve initial memory; no speech is needed. For a supp
 Preserve memory unless explicitly asked to change it. Request no autonomous wake unless needed.
 When a visual-observation input supplies memory_note, answer the image request with kind speech and nonempty text describing the supplied observation, AND include that exact key and text as one note with type episode, status active, empty sources and covers. A silent null/reflection is not a completed describe-and-remember request. An explicit abstention remains permitted if you cannot answer. Do not put an input packet ID in note sources. Attribute the observation to the vision organ, not independent verification.)";
 // Ollama enforces the output shape; kernel validation still owns semantic invariants.
-json proposal_schema() {
+json proposal_schema(bool allow_actions = false) {
     auto schema = json::parse(R"JSON({
   "type": "object",
   "additionalProperties": false,
@@ -180,6 +180,49 @@ json proposal_schema() {
     // JSON Schema character lengths cannot express the core's UTF-8 byte limits.
     properties["wake_after_ms"]["anyOf"][1]["minimum"] = 0;
     properties["wake_after_ms"]["anyOf"][1]["maximum"] = 365LL * 24 * 60 * 60 * 1000;
+    if (allow_actions) {
+        properties["kind"]["enum"].push_back("action");
+        properties["actions"] = {
+            {"type", "array"},
+            {"maxItems", output_limits::actions},
+            {"items", {
+                {"type", "object"},
+                {"additionalProperties", false},
+                {"required", json::array({"id", "tool", "arguments"})},
+                {"properties", {
+                    {"id", {{"type", "string"}}},
+                    {"tool", {{"type", "string"}}},
+                    {"arguments", {{"type", "object"}}}
+                }}
+            }}
+        };
+        const json signal_list = {
+            {"type", "array"},
+            {"maxItems", output_limits::watch_signals},
+            {"items", {{"type", "string"}}}
+        };
+        properties["watch"] = {
+            {"anyOf", json::array({
+                {{"type", "null"}},
+                {
+                    {"type", "object"},
+                    {"additionalProperties", false},
+                    {"required", json::array({"id", "all_of", "any_of", "cancel_on", "deadline_after_ms", "context"})},
+                    {"properties", {
+                        {"id", {{"type", "string"}}},
+                        {"all_of", signal_list},
+                        {"any_of", signal_list},
+                        {"cancel_on", signal_list},
+                        {"deadline_after_ms", {{"anyOf", json::array({
+                            {{"type", "null"}},
+                            {{"type", "integer"}, {"minimum", 1}, {"maximum", 365LL * 24 * 60 * 60 * 1000}}
+                        })}}},
+                        {"context", {{"type", "object"}}}
+                    }}
+                }
+            })}
+        };
+    }
     return schema;
 }
 struct Transfer {
@@ -201,14 +244,26 @@ struct Transfer {
 struct HttpBackend::Impl {
     json config, receipt = json::object();
     std::string url, identity;
-    bool ollama = false, remote = true;
+    bool ollama = false, remote = true, allow_actions = false;
     std::size_t max_prompt = 12288;
     int output = 512, context = 4096, threads = 2;
     explicit Impl(json c) : config(std::move(c)) {
         static CurlGlobal global; (void)global;
         need(config.is_object(), "invalid HTTP configuration");
-        const std::set<std::string> fields = {"kind", "base_url", "model", "api_key_env", "credential_file", "context_tokens", "threads", "max_output_tokens", "max_prompt_bytes", "request_options", "remote"};
+        const std::set<std::string> fields = {"kind", "base_url", "model", "api_key_env", "credential_file", "context_tokens", "threads", "max_output_tokens", "max_prompt_bytes", "request_options", "remote", "allow_actions", "tools"};
         for (const auto& [key, value] : config.items()) { (void)value; need(fields.count(key) != 0, "unknown HTTP configuration field"); }
+        if (config.contains("allow_actions")) {
+            need(config.at("allow_actions").is_boolean(), "invalid allow_actions flag");
+            allow_actions = config.at("allow_actions").get<bool>();
+        }
+        if (config.contains("tools")) {
+            need(config.at("tools").is_array() && config.at("tools").size() <= 32 &&
+                 config.at("tools").dump().size() <= 8192, "invalid HTTP tools catalog");
+            for (const auto& tool : config.at("tools")) {
+                need(tool.is_object() && tool.contains("name") && tool.at("name").is_string() &&
+                     safe_string(tool.at("name").get<std::string>(), 128), "invalid HTTP tool entry");
+            }
+        }
         const auto kind = config.at("kind").get<std::string>();
         need(kind == "ollama" || kind == "chat_completions", "unsupported HTTP adapter"); ollama = kind == "ollama";
         auto base = config.at("base_url").get<std::string>();
@@ -269,7 +324,15 @@ struct HttpBackend::Impl {
             {"subject", p.state.subject}, {"tick", p.state.tick}, {"parent", p.state.head},
             {"temporal", prompt_temporal(p)}, {"prior_unsettled_attempt", p.prior_unsettled_attempt}, {"inputs", p.inputs},
             {"occasion", {{"id", p.occasion.id}, {"kind", p.occasion.kind}, {"payload", p.occasion.payload}}}};
-        return json::array({{{"role", "system"}, {"content", instruction}}, {{"role", "user"}, {"content", data.dump()}}});
+        std::string sys = instruction;
+        if (allow_actions) {
+            sys += "\nAction transitions are enabled: set kind to \"action\", text to \"\", and emit non-empty \"actions\":[{\"id\":\"call-1\",\"tool\":\"tool_name\",\"arguments\":{}}] to invoke host tools."
+                   "\nOptional \"watch\":{\"id\":\"w-1\",\"all_of\":[],\"any_of\":[],\"cancel_on\":[],\"deadline_after_ms\":null,\"context\":{}} waits for external signals without polling.";
+            if (config.contains("tools") && !config.at("tools").empty()) {
+                sys += "\nAvailable host tools: " + config.at("tools").dump();
+            }
+        }
+        return json::array({{{"role", "system"}, {"content", sys}}, {{"role", "user"}, {"content", data.dump()}}});
     }
 };
 HttpBackend::HttpBackend(json config) : impl_(std::make_unique<Impl>(std::move(config))) {}
@@ -290,7 +353,7 @@ Proposal HttpBackend::propose_attempt(const Attempt& a, millis timeout, const st
 Outcome HttpBackend::respond_attempt(const Attempt& a, millis timeout, const std::function<bool()>& cancelled) {
     impl_->receipt = json::object();
     need(context_fits(a.present), "HTTP inference exceeds limits");
-    const json schema = {{"anyOf", json::array({proposal_schema(), {
+    const json schema = {{"anyOf", json::array({proposal_schema(impl_->allow_actions), {
             {"type", "object"}, {"additionalProperties", false},
             {"required", json::array({"kind", "reason", "detail"})},
             {"properties", {{"kind", {{"const", "abstain"}}},

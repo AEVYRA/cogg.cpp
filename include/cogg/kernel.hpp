@@ -73,12 +73,50 @@ struct Present {
 // Stored admission/Present receipts remain complete.
 json prompt_temporal(const Present&);
 struct MemoryWrite { std::string key; json value; };
+struct ActionCall {
+    std::string id;
+    std::string tool;
+    json arguments = json::object();
+};
+struct WatchSpec {
+    std::string id;
+    std::vector<std::string> all_of;
+    std::vector<std::string> any_of;
+    std::vector<std::string> cancel_on;
+    std::optional<millis> deadline_after_ms;
+    json context = json::object();
+};
+WatchSpec parse_watch_spec(const json& value);
+json watch_spec_json(const WatchSpec& value);
+struct EffectReceipt {
+    std::string id;
+    std::string subject;
+    std::string commit_id;
+    std::string action_id;
+    std::string tool;
+    std::string status;
+    json output;
+    millis executed_at = 0;
+};
+struct PendingActions {
+    std::string commit_id;
+    std::int64_t tick = 0;
+    std::vector<ActionCall> actions;
+    std::vector<EffectReceipt> completed;
+};
+struct SignalResult {
+    std::string signal_id;
+    bool duplicate = false;
+    std::vector<std::string> triggered_occasions;
+};
 struct Proposal {
     std::string kind = "null";
     std::string text;
     std::vector<MemoryWrite> memory;
     std::optional<millis> wake_after_ms;
     std::vector<MemoryNote> notes;
+    std::vector<ActionCall> actions;
+    std::optional<WatchSpec> watch;
 };
 // Untrusted JSON has no tick, head, signature, or storage mutation fields.
 Proposal parse_proposal(const json& value);
@@ -166,6 +204,22 @@ public:
     json open_tasks(const std::string& subject, const std::string& after_key = "", std::size_t limit = 8);
     void rebuild_memory(const std::string& subject);
     json memory_record(const std::string& subject, const std::string& id);
+    // Crash-safe idempotent external effect journal for committed kind="action" transitions.
+    std::optional<EffectReceipt> find_effect(const std::string& subject, const std::string& commit_id,
+                                             const std::string& action_id);
+    EffectReceipt record_effect(const std::string& subject, const std::string& commit_id,
+                                const std::string& action_id, const std::string& status,
+                                const json& output, millis now);
+    std::optional<PendingActions> pending_actions(const std::string& subject);
+    std::string submit_action_results(const std::string& subject, const std::string& commit_id, millis now);
+    // First-class kernel event-watches and signal bus (0 premature LLM wakes).
+    std::string watch(const std::string& subject, const WatchSpec& spec, millis now);
+    bool cancel_watch(const std::string& subject, const std::string& watch_id, millis now,
+                      bool emit_occasion = false);
+    json active_watches(const std::string& subject);
+    SignalResult deliver_signal(const std::string& subject, const std::string& signal_key,
+                                const std::string& dedup_key, const json& payload, millis now);
+    std::vector<std::string> sweep_watches(const std::string& subject, millis now);
 private:
     void verify_impl(const std::string& subject, bool compare_memory_index);
     Snapshot commit_locked(const std::string& attempt, const Proposal& proposal, millis now,

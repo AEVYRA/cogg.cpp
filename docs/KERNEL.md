@@ -130,8 +130,12 @@ not a backup protocol; use SQLite backup or stop all writers before copying it.
 An unsettled reservation remains visible after a crash. The next projection says
 `prior_unsettled_attempt`; this may also reflect a concurrent worker and does not
 assert that the earlier computation failed. Retried inference is at-least-once;
-occasion consumption and successor commitment are atomic. This is not an
-exactly-once external-tool guarantee. No external effects are implemented.
+occasion consumption and successor commitment are atomic. For external tool calls
+(`Proposal::kind == "action"`), `Store::record_effect` and `ActionRuntime`
+persist hashed `effect_receipts` keyed by `(subject, commit_id, action_id)` so
+completed receipts are replayed rather than re-executed after a host restart
+(at-most-once execution per recorded receipt; a crash during the physical tool
+call before `record_effect` commits still relies on idempotent downstream tool keys).
 
 Hashes use SHA-256 over this schema's compact nlohmann JSON serialization,
 including sorted object keys. This is a versioned internal encoding, not a claim

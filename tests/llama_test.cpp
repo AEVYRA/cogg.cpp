@@ -19,6 +19,10 @@ void options() {
     rejects([&] { LlamaBackend b(o); }, "invalid inference limits");
     o = {}; o.threads = 0;
     rejects([&] { LlamaBackend b(o); }, "invalid inference limits");
+    o = {}; o.n_gpu_layers = -2;
+    rejects([&] { LlamaBackend b(o); }, "invalid inference limits");
+    o = {}; o.main_gpu = -1;
+    rejects([&] { LlamaBackend b(o); }, "invalid inference limits");
     o = {}; o.model_path = "/nonexistent/cogg-test-model.gguf";
     rejects([&] { LlamaBackend b(o); }, "cannot open GGUF");
 }

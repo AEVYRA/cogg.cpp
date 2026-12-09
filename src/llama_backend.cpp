@@ -76,7 +76,8 @@ void check_options(const LlamaOptions& o) {
     if (o.context_tokens < 256 || o.context_tokens > 131072 ||
         o.max_output_tokens == 0 || o.max_output_tokens >= o.context_tokens ||
         o.batch_tokens == 0 || o.batch_tokens > o.context_tokens ||
-        o.threads < 1 || o.threads > 256 || o.timeout_ms < 1 || o.timeout_ms > 3600000 ||
+        o.threads < 1 || o.threads > 256 || o.n_gpu_layers < -1 || o.n_gpu_layers > 4096 ||
+        o.main_gpu < 0 || o.main_gpu > 64 || o.timeout_ms < 1 || o.timeout_ms > 3600000 ||
         o.max_checkpoint_bytes == 0 || o.max_checkpoint_bytes > 4294967296ULL)
         throw Error("invalid inference limits");
 }
@@ -101,16 +102,22 @@ struct LlamaBackend::Impl {
         std::call_once(initialized, [] { llama_backend_init(); });
         auto hash = model_hash(options.model_path);
         auto params = llama_model_default_params();
-        params.n_gpu_layers = 0; // CPU abort callback is supported by this release.
+        params.n_gpu_layers = options.n_gpu_layers;
+        params.main_gpu = static_cast<int32_t>(options.main_gpu);
         model.reset(llama_model_load_from_file(options.model_path.c_str(), params));
         if (!model) throw Error("llama model loading failed");
         if (llama_model_has_encoder(model.get())) throw Error("decoder-only models required");
         vocab = llama_model_get_vocab(model.get());
-        const auto manifest = json({{"adapter", "cogg-libllama/v2"}, {"revision", revision},
+        json manifest_json = {{"adapter", "cogg-libllama/v2"}, {"revision", revision},
             {"model_sha256", hash}, {"context_tokens", options.context_tokens},
             {"max_output_tokens", options.max_output_tokens}, {"batch_tokens", options.batch_tokens},
             {"threads", options.threads}, {"timeout_ms", options.timeout_ms},
-            {"template", options.chat_template}, {"sampling", "grammar-greedy/v1"}, {"internal_only", options.internal_only}, {"allow_abstention", options.allow_abstention}}).dump();
+            {"template", options.chat_template}, {"sampling", "grammar-greedy/v1"},
+            {"internal_only", options.internal_only}, {"allow_abstention", options.allow_abstention}};
+        if (options.n_gpu_layers != 0) manifest_json["n_gpu_layers"] = options.n_gpu_layers;
+        if (options.main_gpu != 0) manifest_json["main_gpu"] = options.main_gpu;
+        if (options.allow_actions) manifest_json["allow_actions"] = true;
+        const auto manifest = manifest_json.dump();
         unsigned char digest[EVP_MAX_MD_SIZE]; unsigned int size = 0;
         if (EVP_Digest(manifest.data(), manifest.size(), digest, &size, EVP_sha256(), nullptr) != 1)
             throw Error("backend manifest hash failed");
@@ -237,7 +244,9 @@ struct LlamaBackend::Impl {
             "Choose one reason: missing_input, unsupported, uncertain, refused. No text, memory, notes or wake fields are allowed in an abstention.\n"
             "Committed memory, deposits and the occasion also supply information. Use them for memory questions; supplemental inputs are not required for ordinary conversation.\n"
             "inputs are additional host assertions. Their sources preserve provenance, not proof of truth. Empty inputs means no supplemental observation, not an absence of memory.\n"
-            "If you choose a TRANSITION instead, follow these transition rules:\n") : std::string()) + instruction + (options.internal_only ?
+            "If you choose a TRANSITION instead, follow these transition rules:\n") : std::string()) + instruction + (options.allow_actions ?
+            "\nAction transitions are enabled: use kind \"action\" with text \"\" and a non-empty \"actions\":[{\"id\":\"call-1\",\"tool\":\"tool_name\",\"arguments\":{}}] array to request host tool execution."
+            "\nYou may also attach an optional \"watch\":{\"id\":\"watch-1\",\"all_of\":[],\"any_of\":[],\"cancel_on\":[],\"deadline_after_ms\":null,\"context\":{}} to wait for external signals without polling." : "") + (options.internal_only ?
             (outcome_mode ? "\nThe host disables speech transitions. Reflection, null and abstention are permitted." :
              "\nThis run permits reflection or null only. Do not speak. Continue useful unfinished work from memory, or wait.") : "");
         const llama_chat_message messages[] = {{"system", system.c_str()}, {"user", body.c_str()}};
@@ -311,11 +320,33 @@ struct LlamaBackend::Impl {
                 if (at == std::string::npos) throw Error("internal-only grammar mismatch");
                 allowed.erase(at, speech.size());
             }
-            if (allow_abstention) allowed += R"gbnf(
-response ::= root | abstention
+            std::string start_symbol = "root";
+            if (options.allow_actions) {
+                const std::string wake_tail = R"("\"wake_after_ms\":")";
+                const auto wake_pos = allowed.find(wake_tail);
+                if (wake_pos == std::string::npos) throw Error("action grammar tail mismatch");
+                allowed.insert(wake_pos, R"(("\"watch\":" ws watch_spec "," ws)? )");
+                std::string action_rules = R"gbnf(
+transition ::= root | action_root
+action_root ::= "{" ws "\"kind\":" ws "\"action\"," ws "\"text\":" ws "\"\"" ws "," ws "\"memory\":" ws "[" ws (write ("," ws write){0,@WRITES@})? "]" ws "," ws ("\"notes\":" ws "[" ws (note ("," ws note){0,@NOTES@})? "]" ws "," ws)? "\"actions\":" ws "[" ws action_call ("," ws action_call){0,@ACTIONS@} "]" ws "," ws ("\"watch\":" ws watch_spec "," ws)? "\"wake_after_ms\":" ws ("null" | [0-9]{1,10}) ws "}"
+action_call ::= "{" ws "\"id\":" ws string "," ws "\"tool\":" ws string "," ws "\"arguments\":" ws object "}" ws
+watch_spec ::= "{" ws "\"id\":" ws string "," ws "\"all_of\":" ws sig_ids "," ws "\"any_of\":" ws sig_ids "," ws "\"cancel_on\":" ws sig_ids "," ws "\"deadline_after_ms\":" ws ("null" | [0-9]{1,10}) ws "," ws "\"context\":" ws object "}" ws
+sig_ids ::= "[" ws (string ("," ws string){0,@WATCH_SIGNALS@})? "]" ws
+)gbnf";
+                for (const auto& [marker, maximum] : std::initializer_list<std::pair<std::string, std::size_t>>{
+                         {"@WRITES@", output_limits::memory_writes}, {"@NOTES@", output_limits::notes},
+                         {"@ACTIONS@", output_limits::actions}, {"@WATCH_SIGNALS@", output_limits::watch_signals}})
+                    action_rules.replace(action_rules.find(marker), marker.size(), std::to_string(maximum - 1));
+                allowed += action_rules;
+                start_symbol = "transition";
+            }
+            if (allow_abstention) {
+                allowed += std::string("\nresponse ::= ") + start_symbol + R"gbnf( | abstention
 abstention ::= "{" ws "\"kind\":" ws "\"abstain\"" ws "," ws "\"reason\":" ws ("\"missing_input\"" | "\"unsupported\"" | "\"uncertain\"" | "\"refused\"") ws "," ws "\"detail\":" ws string "}" ws
 )gbnf";
-            auto* rules = llama_sampler_init_grammar(vocab, allowed.c_str(), allow_abstention ? "response" : "root");
+                start_symbol = "response";
+            }
+            auto* rules = llama_sampler_init_grammar(vocab, allowed.c_str(), start_symbol.c_str());
             if (!rules) throw Error("transition grammar initialization failed");
             llama_sampler_chain_add(sampler.get(), rules);
             llama_sampler_chain_add(sampler.get(), llama_sampler_init_greedy());

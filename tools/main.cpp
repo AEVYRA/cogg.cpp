@@ -21,6 +21,22 @@ std::int64_t number(const char* arg) {
     if (used != s.size() || n < 0) throw cogg::Error("expected a nonnegative integer");
     return n;
 }
+std::int64_t signed_number(const char* arg) {
+    std::size_t used = 0;
+    const std::string s(arg);
+    const auto n = std::stoll(s, &used);
+    if (used != s.size()) throw cogg::Error("expected an integer");
+    return n;
+}
+std::vector<std::string> split_csv(const std::string& s) {
+    std::vector<std::string> out;
+    std::istringstream in(s);
+    std::string item;
+    while (std::getline(in, item, ',')) {
+        if (!item.empty()) out.push_back(item);
+    }
+    return out;
+}
 // Deliberately deterministic: demonstrates runtime mechanics, not intelligence.
 class Counter final : public cogg::Backend {
 public:
@@ -43,12 +59,16 @@ void usage() {
                  "cogg-cli send DB SUBJECT IDEMPOTENCY-KEY TEXT\n"
                  "cogg-cli run DB SUBJECT [steps=0 idle-base-ms=0]\n"
                  "cogg-cli run-model DB SUBJECT MODEL.gguf [--steps N] [--ctx N]\n"
-                 "    [--tokens N] [--threads N] [--timeout-ms N] [--template NAME]\n"
-                 "    [--release-context] [--once] [--internal-only] [--allow-abstention] [--context FILE (requires --once)]\n"
-                 "    [--checkpoint-dir DIRECTORY] [--checkpoint-mib N]\n"
+                 "    [--tokens N] [--threads N] [--n-gpu-layers N] [--main-gpu N] [--timeout-ms N] [--template NAME]\n"
+                 "    [--release-context] [--once] [--internal-only] [--allow-abstention] [--allow-actions]\n"
+                 "    [--context FILE (requires --once)] [--checkpoint-dir DIRECTORY] [--checkpoint-mib N]\n"
                  "cogg-cli run-route DB SUBJECT CONFIG --route ID[,ID...] [--allow-remote]\n"
                  "    [--timeout-ms N] [--attempt-timeout-ms N] [--require-exact-tokens]\n"
                  "    [--require-checkpoint] [--require-cancellation] [--context FILE] (one routed step)\n"
+                 "cogg-cli watch DB SUBJECT WATCH-ID [--all-of SIG,...] [--any-of SIG,...]\n"
+                 "    [--cancel-on SIG,...] [--deadline-ms N]\n"
+                 "cogg-cli watches DB SUBJECT\n"
+                 "cogg-cli signal DB SUBJECT SIGNAL-KEY DEDUP-KEY [PAYLOAD-JSON]\n"
                  "cogg-cli schedule DB SUBJECT\n"
                  "cogg-cli duration DB SUBJECT FROM-COMMIT TO-COMMIT\n"
                  "cogg-cli inspect DB SUBJECT\n"
@@ -94,6 +114,28 @@ int main(int argc, char** argv) {
             std::cout << store.memory_record(subject, argv[4]).dump(2) << '\n';
         } else if (command == "rebuild-memory" && argc == 4) {
             store.rebuild_memory(subject); std::cout << "rebuilt memory index; subject unchanged\n";
+        } else if (command == "watches" && argc == 4) {
+            std::cout << store.active_watches(subject).dump(2) << '\n';
+        } else if (command == "watch" && argc >= 5) {
+            cogg::WatchSpec spec;
+            spec.id = argv[4];
+            for (int i = 5; i < argc; ++i) {
+                const std::string flag = argv[i];
+                if (++i >= argc) throw cogg::Error("missing value for " + flag);
+                if (flag == "--all-of") spec.all_of = split_csv(argv[i]);
+                else if (flag == "--any-of") spec.any_of = split_csv(argv[i]);
+                else if (flag == "--cancel-on") spec.cancel_on = split_csv(argv[i]);
+                else if (flag == "--deadline-ms") spec.deadline_after_ms = number(argv[i]);
+                else throw cogg::Error("unknown watch option: " + flag);
+            }
+            const auto rec_id = store.watch(subject, spec, cogg::wall_now());
+            std::cout << cogg::json({{"record_id", rec_id}, {"watch_id", spec.id}}).dump() << '\n';
+        } else if (command == "signal" && (argc == 6 || argc == 7)) {
+            cogg::json payload = cogg::json::object();
+            if (argc == 7) payload = cogg::json::parse(argv[6]);
+            const auto res = store.deliver_signal(subject, argv[4], argv[5], payload, cogg::wall_now());
+            std::cout << cogg::json({{"signal_id", res.signal_id}, {"duplicate", res.duplicate},
+                                     {"triggered_occasions", res.triggered_occasions}}).dump() << '\n';
         } else if (command == "verify" && argc == 4) {
             store.verify(subject);
             std::cout << "verified " << subject << " tick=" << store.snapshot(subject).tick << '\n';
@@ -152,8 +194,21 @@ int main(int argc, char** argv) {
                 if (flag == "--release-context") { release = true; continue; }
                 if (flag == "--once") { once = true; continue; }
                 if (flag == "--allow-abstention") { options.allow_abstention = true; continue; }
+                if (flag == "--allow-actions") { options.allow_actions = true; continue; }
                 if (flag == "--internal-only") { options.internal_only = true; continue; }
                 if (++i >= argc) throw cogg::Error("missing value for " + flag);
+                if (flag == "--n-gpu-layers") {
+                    const auto layers = signed_number(argv[i]);
+                    if (layers < -1 || layers > 4096) throw cogg::Error("n-gpu-layers must be -1..4096");
+                    options.n_gpu_layers = static_cast<int>(layers);
+                    continue;
+                }
+                if (flag == "--main-gpu") {
+                    const auto gpu = number(argv[i]);
+                    if (gpu > 64) throw cogg::Error("main-gpu must be 0..64");
+                    options.main_gpu = static_cast<int>(gpu);
+                    continue;
+                }
                 if (flag == "--context") {
                     std::ifstream file(argv[i]);
                     if (!file) throw cogg::Error("cannot open admission context");
